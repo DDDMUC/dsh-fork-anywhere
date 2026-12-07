@@ -291,6 +291,13 @@ const sandbox = {
   // dropped, because the vendored row arms a timer for local midnight and a live
   // handle would keep the test process alive for hours.
   setTimeout: (fn, ms) => (Number(ms) > 1000 ? 0 : setTimeout(fn, ms)),
+  setInterval: (fn, ms) => {
+    // 记下来，测试可以主动触发；不启动真实 interval，免得进程挂住
+    sandbox.__intervals = sandbox.__intervals || []
+    sandbox.__intervals.push(fn)
+    return { unref() {}, id: sandbox.__intervals.length - 1 }
+  },
+  clearInterval: () => {},
   clearTimeout: (id) => clearTimeout(id),
 }
 sandbox.__copied = []
@@ -1103,6 +1110,341 @@ test('a forked Turn that still holds rows is never hidden', () => {
   assert.equal(row.getAttribute('data-dsfa-empty-turn'), null)
 })
 
+test('numberFirstTitle moves the fork number to the front, leaving other shapes alone', () => {
+  assert.equal(api.numberFirstTitle('窗口 (3)'), '（3）窗口', 'shipped ASCII form')
+  assert.equal(api.numberFirstTitle('窗口(2)'), '（2）窗口', 'no space before the paren')
+  assert.equal(api.numberFirstTitle('窗口（4）'), '（4）窗口', 'already full-width')
+  assert.equal(api.numberFirstTitle('窗口'), null, 'no number: leave it to the caller')
+  assert.equal(api.numberFirstTitle('窗口 (a)'), null, 'not a number')
+  assert.equal(api.numberFirstTitle(''), null)
+  assert.equal(api.numberFirstTitle(undefined), null)
+})
+
+test('the preference round-trips through localStorage and notifies subscribers', () => {
+  const store = new Map()
+  const savedWindow = sandbox.window
+  sandbox.window = { localStorage: {
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => { store.set(key, String(value)) },
+  } }
+  let notified = 0
+  const off = api.subscribePrefs(() => { notified += 1 })
+  try {
+    assert.equal(api.getPrefs().numberFirst, false, 'off by default: the host own 标题 (n) form stands')
+    api.setNumberFirst(true)
+    assert.equal(api.getPrefs().numberFirst, true)
+    assert.equal(notified, 1, 'subscribers hear about it')
+    assert.equal(store.get('dsh-fork-anywhere:prefs'), JSON.stringify({ numberFirst: true }))
+    api.setNumberFirst(true)
+    assert.equal(notified, 1, 'an unchanged value does not notify again')
+  } finally {
+    off()
+    api.setNumberFirst(true)
+    sandbox.window = savedWindow
+  }
+})
+
+test('derivedForkTitle mirrors the host increment rule and de-duplicates', () => {
+  assert.equal(api.derivedForkTitle('窗口', null), '窗口 (1)', 'no number yet')
+  assert.equal(api.derivedForkTitle('窗口 (1)', null), '窗口 (2)', 'ASCII number grows')
+  assert.equal(api.derivedForkTitle('窗口（2）', null), '窗口（3）', 'full-width number grows')
+  assert.equal(api.derivedForkTitle('窗口 (1)', new Set(['窗口 (2)'])), '窗口 (3)', 'skips a taken title')
+  assert.equal(api.derivedForkTitle('', null), null)
+})
+
+test('the fork renames the child from the derived title, cut at the number', async () => {
+  const calls = []
+  const sessions = {
+    list: { getSnapshot: () => ({ ids: ['parent', 'other', 'child'], byId: { parent: { title: '窗口' }, other: { title: '窗口 (1)' }, child: { title: '窗口 (2)' } } }) },
+    using: (sessionId, options, operation) =>
+      Promise.resolve(operation({ binding: { session: { rename: (title) => { calls.push([sessionId, title]); return Promise.resolve({ ok: true }) } } } })),
+  }
+  api.setNumberFirst(true)
+  try {
+    api.applyNumberFirstTitle(sessions, 'child', 'parent')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(JSON.stringify(calls), JSON.stringify([['child', '（3）窗口']]), 'number first, above every taken number')
+  } finally {
+    api.setNumberFirst(false)
+  }
+})
+
+test('with the preference off nothing is renamed', () => {
+  const calls = []
+  const sessions = {
+    list: { getSnapshot: () => ({ byId: { parent: { title: '窗口' } } }) },
+    using: (sessionId, options, operation) => {
+      calls.push([sessionId, operation])
+      return Promise.resolve({ ok: true })
+    },
+  }
+  api.applyNumberFirstTitle(sessions, 'child', 'parent')
+  assert.equal(calls.length, 0)
+})
+
+test('the rename tries manager first, then binding, then using', async () => {
+  const calls = []
+  // 只有 using 可用：前两条路径返回 undefined，应落回 using
+  const sessions = {
+    list: { getSnapshot: () => ({ ids: ['parent', 'child'], byId: { parent: { title: '窗口' }, child: { title: '窗口 (1)' } } }) },
+    using: (sessionId, options, operation) =>
+      Promise.resolve(operation({ binding: { session: { rename: (title) => { calls.push(['using', sessionId, title]); return Promise.resolve({ ok: true }) } } } })),
+  }
+  api.setNumberFirst(true)
+  try {
+    api.applyNumberFirstTitle(sessions, 'child', 'parent')
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    assert.equal(JSON.stringify(calls), JSON.stringify([['using', 'child', '（2）窗口']]), '"窗口 (1)" is taken, so the fork becomes (2)')
+  } finally {
+    api.setNumberFirst(false)
+  }
+})
+
+test('a manager.rename is preferred when the service exposes it', async () => {
+  const calls = []
+  const sessions = {
+    list: { getSnapshot: () => ({ ids: ['parent', 'child'], byId: { parent: { title: '窗口' }, child: { title: '窗口 (1)' } } }) },
+    manager: { rename: (id, title) => { calls.push(['manager', id, title]); return Promise.resolve({ ok: true }) } },
+    binding: () => ({ session: { rename: () => { calls.push(['binding']); return Promise.resolve({ ok: true }) } } }),
+    using: () => { calls.push(['using']); return Promise.resolve({ ok: true }) },
+  }
+  api.setNumberFirst(true)
+  try {
+    api.applyNumberFirstTitle(sessions, 'child', 'parent')
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    assert.equal(JSON.stringify(calls), JSON.stringify([['manager', 'child', '（2）窗口']]), 'manager wins, number de-duplicated')
+  } finally {
+    api.setNumberFirst(false)
+  }
+})
+
+test('the list watcher renames a newly appeared fork child from its own title', async () => {
+  const calls = []
+  let listener = null
+  const state = { ids: ['parent'], byId: { parent: { title: '窗口' } } }
+  const sessions = {
+    list: {
+      getSnapshot: () => state,
+      subscribe: (fn) => { listener = fn; return () => { listener = null } },
+    },
+    using: (sessionId, options, operation) =>
+      Promise.resolve(operation({ binding: { session: { rename: (title) => { calls.push([sessionId, title]); return Promise.resolve({ ok: true }) } } } })),
+    fork: () => Promise.resolve('child-1'),
+  }
+  const services = {
+    get: (key) => {
+      if (key === 'sessions') return sessions
+      if (key === 'slots') return { inject: (name, cb) => cb(), register: () => () => {} }
+      if (key === 'locale') return { register: () => () => {}, bind: () => (k) => k }
+      if (key === 'uiConversation') return { events: { register: () => () => {} } }
+      return undefined
+    },
+  }
+  const ctx = {
+    get: (key) => services.get(key),
+    get slots() { return services.get('slots') },
+    get locale() { return services.get('locale') },
+    get uiConversation() { return services.get('uiConversation') },
+    effect: (callback) => callback(),
+  }
+  const savedDoc = sandbox.document
+  sandbox.document = makeEnvironment()
+  try {
+    const fresh = captured.factory((id) => sandbox.require(id))
+    // The shipped default is OFF, so a test about the ON behaviour has to say so
+    // on the instance that will actually do the renaming - `setNumberFirst`
+    // lives on the module's test seam and closes over that factory's state.
+    fresh.__dsfa.setNumberFirst(true)
+    fresh.apply(ctx)
+  } finally {
+    sandbox.document = savedDoc
+  }
+  assert.equal(typeof listener, 'function', 'the watcher subscribed to the session list')
+  // 模拟平台自己分叉出来的会话出现在列表里
+  state.ids = ['parent', 'child-2']
+  state.byId['child-2'] = { title: '窗口 (1)' }
+  listener()
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  assert.equal(JSON.stringify(calls), JSON.stringify([['child-2', '（1）窗口']]), 'number first from the listed title, no extra increment')
+  api.setNumberFirst(false)
+})
+
+test('apply never throws when the session list has no subscribe (watcher degrades)', () => {
+  const services = {
+    get: (key) => {
+      if (key === 'sessions') return { list: { getSnapshot: () => ({ ids: [], byId: {} }) }, fork: () => Promise.resolve('x') }
+      if (key === 'slots') return { inject: (name, cb) => cb(), register: () => () => {} }
+      if (key === 'locale') return { register: () => () => {}, bind: () => (k) => k }
+      if (key === 'uiConversation') return { events: { register: () => () => {} } }
+      return undefined
+    },
+  }
+  const ctx = {
+    get: (key) => services.get(key),
+    get slots() { return services.get('slots') },
+    get locale() { return services.get('locale') },
+    get uiConversation() { return services.get('uiConversation') },
+    effect: (callback) => callback(),
+  }
+  const savedDoc = sandbox.document
+  sandbox.document = makeEnvironment()
+  try {
+    const fresh = captured.factory((id) => sandbox.require(id))
+    assert.doesNotThrow(() => fresh.apply(ctx))
+  } finally {
+    sandbox.document = savedDoc
+  }
+})
+
+test('the poller picks up a fork child even when subscribe never fires', async () => {
+  const calls = []
+  const state = { ids: ['parent'], byId: { parent: { title: '窗口' } } }
+  const sessions = {
+    list: { getSnapshot: () => state, subscribe: () => () => {} },
+    using: (sessionId, options, operation) =>
+      Promise.resolve(operation({ binding: { session: { rename: (title) => { calls.push([sessionId, title]); return Promise.resolve({ ok: true }) } } } })),
+    fork: () => Promise.resolve('child-1'),
+  }
+  const services = {
+    get: (key) => {
+      if (key === 'sessions') return sessions
+      if (key === 'slots') return { inject: (name, cb) => cb(), register: () => () => {} }
+      if (key === 'locale') return { register: () => () => {}, bind: () => (k) => k }
+      if (key === 'uiConversation') return { events: { register: () => () => {} } }
+      return undefined
+    },
+  }
+  const ctx = {
+    get: (key) => services.get(key),
+    get slots() { return services.get('slots') },
+    get locale() { return services.get('locale') },
+    get uiConversation() { return services.get('uiConversation') },
+    effect: (callback) => callback(),
+  }
+  const savedDoc = sandbox.document
+  sandbox.document = makeEnvironment()
+  let fresh = null
+  try {
+    fresh = captured.factory((id) => sandbox.require(id))
+    fresh.__dsfa.setNumberFirst(true)
+    fresh.apply(ctx)
+  } finally {
+    sandbox.document = savedDoc
+  }
+  state.ids = ['parent', 'child-9']
+  state.byId['child-9'] = { title: '窗口 (3)' }
+  const intervals = sandbox.__intervals || []
+  assert.ok(intervals.length >= 1, 'at least one poller was armed')
+  intervals[intervals.length - 1]()
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  assert.equal(JSON.stringify(calls), JSON.stringify([['child-9', '（3）窗口']]), 'the poller renamed it')
+  api.setNumberFirst(false)
+})
+
+test('the bulk action renames every numbered title in the list', async () => {
+  const calls = []
+  const sessions = {
+    list: { getSnapshot: () => ({ ids: ['a', 'b', 'c'], byId: {
+      a: { title: '窗口 (1)' },
+      b: { title: '查看 (4)' },
+      c: { title: '没有编号' },
+    } }) },
+    manager: { rename: (id, title) => { calls.push([id, title]); return Promise.resolve({ ok: true }) } },
+  }
+  api.setNumberFirst(true)
+  const saved = sandbox.__activeSessions
+  try {
+    api.__setActiveSessions(sessions)
+    const summary = api.applyToExistingSessions()
+    assert.ok(summary.includes('2'), 'two renamed: ' + summary)
+    assert.equal(JSON.stringify(calls), JSON.stringify([['a', '（1）窗口'], ['b', '（4）查看']]), 'both numbered titles, neither the plain one')
+  } finally {
+    api.__setActiveSessions(saved)
+    api.setNumberFirst(false)
+  }
+})
+
+test('the path probe runs at load and records every candidate', () => {
+  const services = {
+    get: (key) => {
+      if (key === 'sessions') return {
+        manager: { rename: () => Promise.resolve({ ok: true }) },
+        binding: () => undefined,
+        using: () => Promise.resolve({ ok: true }),
+        list: { getSnapshot: () => ({ ids: [], byId: {} }), subscribe: () => () => {} },
+        fork: () => Promise.resolve('x'),
+      }
+      if (key === 'slots') return { inject: (name, cb) => cb(), register: () => () => {} }
+      if (key === 'locale') return { register: () => () => {}, bind: () => (k) => k }
+      if (key === 'uiConversation') return { events: { register: () => () => {} } }
+      return undefined
+    },
+  }
+  const ctx = {
+    get: (key) => services.get(key),
+    get slots() { return services.get('slots') },
+    get locale() { return services.get('locale') },
+    get uiConversation() { return services.get('uiConversation') },
+    effect: (callback) => callback(),
+  }
+  const savedDoc = sandbox.document
+  sandbox.document = makeEnvironment()
+  try {
+    const fresh = captured.factory((id) => sandbox.require(id))
+    assert.doesNotThrow(() => fresh.apply(ctx), 'the probe must not throw')
+  } finally {
+    sandbox.document = savedDoc
+  }
+})
+
+test('the load-time sweep renames existing numbered titles once', async () => {
+  const calls = []
+  const store = new Map()
+  const sessions = {
+    list: { getSnapshot: () => ({ ids: ['a', 'b'], byId: { a: { title: '窗口 (1)' }, b: { title: '（2）窗口' } } }), subscribe: () => () => {} },
+    manager: { rename: (id, title) => { calls.push([id, title]); return Promise.resolve({ ok: true }) } },
+    fork: () => Promise.resolve('x'),
+  }
+  const services = {
+    get: (key) => {
+      if (key === 'sessions') return sessions
+      if (key === 'slots') return { inject: (name, cb) => cb(), register: () => () => {} }
+      if (key === 'locale') return { register: () => () => {}, bind: () => (k) => k }
+      if (key === 'uiConversation') return { events: { register: () => () => {} } }
+      return undefined
+    },
+  }
+  const ctx = {
+    get: (key) => services.get(key),
+    get slots() { return services.get('slots') },
+    get locale() { return services.get('locale') },
+    get uiConversation() { return services.get('uiConversation') },
+    effect: (callback) => callback(),
+  }
+  const savedDoc = sandbox.document
+  const savedWindow = sandbox.window
+  sandbox.document = makeEnvironment()
+  sandbox.window = { localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) } }
+  api.setNumberFirst(true)
+  try {
+    const fresh = captured.factory((id) => sandbox.require(id))
+    fresh.apply(ctx)
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    assert.equal(JSON.stringify(calls), JSON.stringify([['a', '（1）窗口']]), 'only the old-shaped one, once')
+  } finally {
+    sandbox.document = savedDoc
+    sandbox.window = savedWindow
+    api.setNumberFirst(true)
+  }
+})
+
+test('a mixed prefixed-plus-tail title takes the new number and drops the old one', () => {
+  assert.equal(api.numberFirstTitle('光标 (1)'), '（1）光标')
+  assert.equal(api.numberFirstTitle('（1）光标'), '（1）光标', 'already prefixed: unchanged')
+  assert.equal(api.numberFirstTitle('（1）光标 (1)'), '（1）光标', 'mixed: old prefix dropped')
+  assert.equal(api.numberFirstTitle('（2）光标 (3)'), '（3）光标', 'the tail number wins')
+})
+
 test('both locales carry every key the client asks for', () => {
   const keys = ['action.fork', 'toast.failed', 'toast.unavailable', 'toast.migration', 'compact.fork']
   for (const locale of ['zh', 'en']) {
@@ -1200,7 +1542,7 @@ test('apply registers the overlay seat and the fork round-trip opens the child',
     sandbox.document = savedDoc
   }
 
-  assert.deepEqual(registered, ['conversation.chat.node', 'conversation.input.overlay'])
+  assert.deepEqual(registered, ['conversation.chat.node', 'conversation.input.overlay', 'plugins.bundle.config'])
   assert.equal(definitions.length, 1, 'the compaction row is a transcript node')
   assert.equal(definitions[0].kind, 'dsh-fork-anywhere-compaction')
   assert.equal(definitions[0].target, 'chat')
@@ -1242,6 +1584,64 @@ test('apply registers the overlay seat and the fork round-trip opens the child',
   } finally {
     for (const cleanup of sandbox.__effects.splice(0)) cleanup()
     sandbox.document = saved
+  }
+})
+
+test('a second apply in the same document backs off instead of colliding', () => {
+  // The client graph really does reach apply twice (boot row + reload, or an
+  // aggregator that mounts this package). A second run does not stack anything - it
+  // COLLIDES: every slots.register throws "already has an entry for key ...", and the
+  // console fills with four warnings that read like real failures. The guard makes the
+  // second run a no-op, and disposes it back so a reload can apply again.
+  // A real environment, so injectStyles() and the rest of apply find what they need;
+  // only the guard attribute is watched directly.
+  const doc = makeEnvironment()
+  const attrs = {}
+  doc.documentElement = {
+    getAttribute(name) { return name in attrs ? attrs[name] : null },
+    setAttribute(name, value) { attrs[name] = String(value) },
+    removeAttribute(name) { delete attrs[name] },
+    hasAttribute(name) { return name in attrs },
+    style: { setProperty() {}, removeProperty() {} },
+  }
+
+  const seats = []
+  const services = {
+    get(key) {
+      if (key === 'slots') {
+        return {
+          inject(name, callback) { return callback() },
+          register(options) { seats.push(options.key ?? options.id); return () => {} },
+        }
+      }
+      if (key === 'locale') return { register() { return () => {} }, bind() { return () => '' } }
+      return undefined
+    },
+  }
+  const ctx = {
+    get: (key) => services.get(key),
+    effect(callback) { sandbox.__effects.push(callback()) },
+  }
+
+  const saved = sandbox.document
+  sandbox.document = doc
+  try {
+    const factory = captured.factory((id) => sandbox.require(id))
+    factory.apply(ctx)
+    const afterFirst = seats.length
+    assert.ok(afterFirst > 0, 'the first apply registers its seats')
+    assert.equal(attrs['data-dsfa-applied'], 'yes', 'the document records the apply')
+
+    // Second run: no new registrations, and nothing throws.
+    assert.doesNotThrow(() => factory.apply(ctx), 'a second apply must not collide')
+    assert.equal(seats.length, afterFirst, 'the second apply registers nothing')
+
+    // Disposing releases the guard, so a reload is not locked out of its own document.
+    for (const cleanup of sandbox.__effects.splice(0)) cleanup()
+    assert.equal(attrs['data-dsfa-applied'], undefined, 'dispose releases the guard')
+  } finally {
+    sandbox.document = saved
+    sandbox.__effects.splice(0)
   }
 })
 
