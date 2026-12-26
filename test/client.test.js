@@ -777,19 +777,50 @@ test('a remounted chat column is picked up by the watchdog', () => {
   assert.notEqual(replacement.querySelector('[data-dsfa-host="1"]'), null, 'the new column is decorated')
 })
 
-test('apply publishes a status record that can be read off disk', () => {
+// Run the real seat, including its scheduled pass. Count calls before teardown:
+// removing owned buttons on unload is necessary, not a diagnostic scan.
+function exerciseDiagnostics(flag) {
   const stored = new Map()
+  const reads = []
+  const writes = []
   const sandboxStore = {
-    getItem: (key) => (stored.has(key) ? stored.get(key) : null),
+    getItem(key) {
+      reads.push(key)
+      if (key === 'dsh-fork-anywhere/debug') {
+        if (flag instanceof Error) throw flag
+        return flag
+      }
+      return stored.get(key) ?? null
+    },
     setItem: (key, value) => {
+      writes.push(key)
       stored.set(key, String(value))
     },
   }
-  const savedLocal = sandbox.localStorage
-  sandbox.localStorage = sandboxStore
+  const doc = makeEnvironment()
+  const prompt = makePromptRow()
+  const marker = makeElement('div', { 'data-dsfa-node-row': '1' })
+  let rects = 0
+  marker.getClientRects = () => { rects += 1; return [{}] }
+  doc.flow.append(prompt.row, marker, makeElement('div', { 'data-turn-tail': '1' }))
+  const scans = []
+  const queryAll = doc.querySelectorAll
+  doc.querySelectorAll = (selector) => { scans.push(selector); return queryAll(selector) }
+  const flowQueries = []
+  const flowAll = doc.flow.querySelectorAll
+  doc.flow.querySelectorAll = (selector) => { flowQueries.push(selector); return flowAll(selector) }
+  let snapshots = 0
+  const sessions = {
+    list: {
+      getSnapshot: () => { snapshots += 1; return { ids: ['parent'], byId: { parent: { title: 'Title (1)' } } } },
+      subscribe: () => () => {},
+    },
+  }
+  const cleanups = []
   const seats = []
   const services = {
     get(key) {
+      if (key === 'sessions') return sessions
       if (key === 'slots') return { inject: (name, callback) => callback(), register: (options, component) => { seats.push({ options, component }); return () => {} } }
       if (key === 'locale') return { register: () => () => {}, bind: () => (k) => k }
       if (key === 'uiConversation') {
@@ -807,24 +838,78 @@ test('apply publishes a status record that can be read off disk', () => {
     get slots() { return services.get('slots') },
     get locale() { return services.get('locale') },
     get uiConversation() { return services.get('uiConversation') },
-    effect: (callback) => callback(),
+    effect: (callback) => cleanups.push(callback()),
   }
-  const savedDoc = sandbox.document
-  sandbox.document = makeEnvironment()
+  const saved = {
+    document: sandbox.document, localStorage: sandbox.localStorage, requestAnimationFrame: sandbox.requestAnimationFrame,
+    __dshForkAnywhere: sandbox.__dshForkAnywhere, __dsfaForkAtCompaction: sandbox.__dsfaForkAtCompaction,
+    __effects: sandbox.__effects, __intervals: sandbox.__intervals,
+  }
+  let frame
+  let updates = 0
+  Object.assign(sandbox, {
+    document: doc, localStorage: sandboxStore, __effects: [], __intervals: [],
+    requestAnimationFrame: (fn) => { frame = fn; return 1 },
+  })
   try {
-    const fresh = captured.factory((id) => sandbox.require(id))
+    const react = { ...sandbox.require('react'), useState: (initial) => [initial, () => { updates += 1 }] }
+    const fresh = captured.factory((id) => id === 'react' ? react : sandbox.require(id))
     fresh.apply(ctx)
+    const overlay = seats.find((seat) => seat.options.name === 'conversation.input.overlay')
+    const snapshot = makeSnapshot({ nodes: new Map([['user:12', { kind: 'user', data: { seq: 12 } }]]) })
+    overlay.component({ ...overlay.options.inject('source'), useChat: (select) => select(snapshot) })
+    frame()
+    assert.equal(prompt.bar.querySelector(api.HOST_SELECTOR).getAttribute('data-dsfa-seq'), '12')
+    return { stored, reads, writes, scans: scans.slice(), flowQueries, rects, updates, snapshots }
   } finally {
-    sandbox.document = savedDoc
-    sandbox.localStorage = savedLocal
+    for (const cleanup of [...sandbox.__effects, ...cleanups]) cleanup()
+    Object.assign(sandbox, saved)
   }
+}
+
+test('default, disabled or inaccessible diagnostics cost no render scans, layout or status I/O', () => {
+  for (const flag of [null, '0', 'true', new Error('storage blocked')]) {
+    const result = exerciseDiagnostics(flag)
+    assert.deepEqual(result.scans, [])
+    assert.equal(result.rects, 0)
+    assert.equal(result.updates, 0, 'no diagnostic render after a pass')
+    assert.equal(result.snapshots, 1, 'the watcher seeds its seen set, but no diagnostic title scans run')
+    assert.equal(result.flowQueries.includes('[data-turn-tail]'), false)
+    assert.equal(result.flowQueries.includes('[data-turn-process]'), false)
+    assert.deepEqual(result.writes, [])
+    assert.deepEqual(result.reads.filter((key) => key !== 'dsh-fork-anywhere/swept'), ['dsh-fork-anywhere/debug'])
+  }
+})
+
+test('explicit debug mode publishes load, layout, reconciliation and rename diagnostics', () => {
+  const { stored, rects, updates, reads } = exerciseDiagnostics('1')
   const raw = stored.get('dsh-fork-anywhere/status')
   assert.equal(typeof raw, 'string', 'the status key is written')
   const status = JSON.parse(raw)
   assert.equal(status.version, api.PLUGIN_VERSION)
   assert.equal(status.loaded, true)
-  assert.equal(status.loaded, true)
   assert.equal(status.services.uiConversation, true)
+  assert.equal(status.dom.nodeRowsPainted, 1)
+  assert.equal(status.turnTailValues, '1')
+  assert.equal(rects > 0, true)
+  assert.equal(updates, 1)
+  assert.ok(JSON.parse(stored.get('dsh-fork-anywhere/log')).some((entry) => entry.step === 'scan'))
+  assert.equal(reads.filter((key) => key === 'dsh-fork-anywhere/debug').length, 1)
+})
+
+test('compaction placement still uses layout without debug when a group collapses', () => {
+  const doc = makeEnvironment()
+  const header = makeElement('div', { 'data-chat-flow-kind': 'turn-process' })
+  header.appendChild(makeTurnProcessStrip(2))
+  const row = makeCompactionRow()
+  const cardRow = makeElement('div', {}, 'compactionRow')
+  const icon = makeElement('span', { 'data-compaction-icon': '' })
+  cardRow.appendChild(icon)
+  row.appendChild(cardRow)
+  doc.flow.append(header, row)
+  assert.equal(api.actionMountOf(icon, row), cardRow)
+  cardRow.hidden = true
+  assert.equal(api.actionMountOf(icon, row), header)
 })
 
 test('a fork child reports the inputs it inherited but can never deliver', () => {
@@ -1364,7 +1449,7 @@ test('the bulk action renames every numbered title in the list', async () => {
   }
 })
 
-test('the path probe runs at load and records every candidate', () => {
+test('debug mode probes each rename path and records its availability', () => {
   const services = {
     get: (key) => {
       if (key === 'sessions') return {
@@ -1388,16 +1473,24 @@ test('the path probe runs at load and records every candidate', () => {
     effect: (callback) => callback(),
   }
   const savedDoc = sandbox.document
+  const savedLocal = sandbox.localStorage
+  const store = new Map([['dsh-fork-anywhere/debug', '1']])
+  sandbox.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) }
   sandbox.document = makeEnvironment()
   try {
     const fresh = captured.factory((id) => sandbox.require(id))
     assert.doesNotThrow(() => fresh.apply(ctx), 'the probe must not throw')
+    assert.deepEqual(JSON.parse(store.get('dsh-fork-anywhere/status')).renameProbe, {
+      manager: 'object', managerRename: 'function', binding: 'function', using: 'function',
+      rename: 'undefined', listSubscribe: 'function',
+    })
   } finally {
     sandbox.document = savedDoc
+    sandbox.localStorage = savedLocal
   }
 })
 
-test('the load-time sweep renames existing numbered titles once', async () => {
+test('without debug, preferences and the one-time rename marker survive reload', () => {
   const calls = []
   const store = new Map()
   const sessions = {
@@ -1423,18 +1516,32 @@ test('the load-time sweep renames existing numbered titles once', async () => {
   }
   const savedDoc = sandbox.document
   const savedWindow = sandbox.window
+  const savedLocal = sandbox.localStorage
+  const savedTimeout = sandbox.setTimeout
+  const scheduled = []
+  sandbox.setTimeout = (callback) => { scheduled.push(callback); return 0 }
   sandbox.document = makeEnvironment()
   sandbox.window = { localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) } }
-  api.setNumberFirst(true)
+  sandbox.localStorage = sandbox.window.localStorage
   try {
     const fresh = captured.factory((id) => sandbox.require(id))
+    fresh.__dsfa.setNumberFirst(true)
     fresh.apply(ctx)
-    await new Promise((resolve) => setTimeout(resolve, 500))
+    assert.equal(scheduled.length, 1)
+    scheduled.shift()()
     assert.equal(JSON.stringify(calls), JSON.stringify([['a', '（1）窗口']]), 'only the old-shaped one, once')
+    assert.equal(store.get('dsh-fork-anywhere/swept'), api.PLUGIN_VERSION)
+    assert.deepEqual([...store.keys()].sort(), ['dsh-fork-anywhere/swept', 'dsh-fork-anywhere:prefs'])
+    sandbox.document = makeEnvironment()
+    const reloaded = captured.factory((id) => sandbox.require(id))
+    assert.equal(reloaded.__dsfa.getPrefs().numberFirst, true)
+    reloaded.apply(ctx)
+    assert.equal(scheduled.length, 0, 'the persisted marker skips a second sweep')
   } finally {
     sandbox.document = savedDoc
     sandbox.window = savedWindow
-    api.setNumberFirst(true)
+    sandbox.localStorage = savedLocal
+    sandbox.setTimeout = savedTimeout
   }
 })
 
